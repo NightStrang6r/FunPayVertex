@@ -28,7 +28,7 @@ logo = f"""
                           ╚═══╝  ╚══════╝╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝{Style.RESET_ALL}
 """
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 Utils.vertex_tools.set_console_title(f"FunPay Vertex v{VERSION}")
 
