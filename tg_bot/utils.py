@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from vertex import Vertex
+    from FunPayAPI.account import Account
 
 from telebot.types import InlineKeyboardMarkup as K, InlineKeyboardButton as B
 import configparser
@@ -18,7 +19,12 @@ import json
 import time
 import unicodedata
 import Utils.vertex_tools
+from locales.localizer import Localizer
+from FunPayAPI.common.utils import interlocutor_id_from_node_name, node_name_from_ids
 from tg_bot import CBT
+
+localizer = Localizer()
+_ = localizer.translate
 
 
 class NotificationTypes:
@@ -49,6 +55,64 @@ class NotificationTypes:
     """Прочие уведомления (плагины)."""
     critical = "13"
     """Не отключаемые критически важные уведомления (только авторизованные юзеры и чаты)."""
+
+
+def is_chat_ref(value: int | str) -> bool:
+    """
+    Является ли значение токеном чата из :func:`chat_ref` (числовой ID чата или u<ID собеседника)?
+    """
+    value = str(value)
+    return value.isdigit() or (value.startswith("u") and value[1:].isdigit())
+
+
+def chat_ref(account: Account | None, chat_id: int | str) -> str:
+    """
+    Токен чата для callback_data кнопок: числовой ID чата, если он известен, иначе u<ID собеседника>
+    (из буквенного ID чата users-X-Y). Токен короткий и не упирается в лимит callback_data (64 байта).
+    Готовый токен возвращается без изменений.
+
+    :param account: аккаунт FunPay. Нужен только для буквенного ID чата.
+    :param chat_id: числовой ID чата, буквенный ID чата (users-X-Y) или готовый токен.
+
+    :raises ValueError: передан буквенный ID чата без аккаунта.
+    """
+    chat_id = str(chat_id)
+    if is_chat_ref(chat_id):
+        return chat_id
+    if account is None:
+        raise ValueError(f"Для буквенного ID чата ({chat_id}) нужен account.")
+    if chat := account.get_chat_by_node_name(chat_id):
+        return str(chat.id)
+    interlocutor_id = interlocutor_id_from_node_name(chat_id, account.id)
+    return f"u{interlocutor_id}" if interlocutor_id is not None else chat_id
+
+
+def resolve_chat_ref(account: Account | None, ref: int | str) -> int | str:
+    """
+    Чат для отправки сообщения по токену из :func:`chat_ref`: буквенный ID чата (users-X-Y).
+    Числовой ID чата остается числовым, если чата нет в списке чатов (или аккаунт не передан).
+
+    :param account: аккаунт FunPay. Без него токен u<ID собеседника> не разобрать.
+    :param ref: токен чата (старые кнопки содержат числовой ID чата - он тоже поддерживается).
+
+    :raises ValueError: передан токен u<ID собеседника> без аккаунта.
+    """
+    ref = str(ref)
+    if ref.isdigit():
+        return account.get_chat_node_name(int(ref)) if account else int(ref)
+    if is_chat_ref(ref):
+        if account is None:
+            raise ValueError(f"Для токена чата ({ref}) нужен account.")
+        return node_name_from_ids(account.id, ref[1:])
+    return ref
+
+
+def chat_link(account: Account | None, ref: int | str) -> str:
+    """
+    Ссылка на чат по токену из :func:`chat_ref`: по числовому ID чата, если он известен,
+    иначе по буквенному ID (users-X-Y) - FunPay открывает чат и по нему.
+    """
+    return f"https://funpay.com/chat/?node={resolve_chat_ref(account, ref)}"
 
 
 def load_authorized_users() -> dict[int, dict[str, bool | None | str]]:
@@ -150,6 +214,133 @@ def escape(text: str) -> str:
     return text
 
 
+def format_message_line(vertex: Vertex, msg, last: dict | None = None, *, force_show_author: bool = False,
+                        chat_url: bool = False, mono: bool = True, hide_watermark: bool = False,
+                        show_ads: bool = True, show_image_name: bool | None = None,
+                        system_message_style: str = "code") -> str:
+    """
+    Форматирует ОДНО сообщение чата (значок по роли автора + тело) в HTML для Telegram.
+
+    Общая логика для всех мест, где нужно показать сообщение чата в тг (уведомления о новых
+    сообщениях, полная/недавняя история чата, синхронизация с форумом) - не дублируй её, зови
+    эту функцию (или format_messages() для готового списка сообщений).
+
+    :param vertex: экземпляр Vertex (нужен account.id, blacklist, show_image_name).
+    :param msg: сообщение чата (FunPayAPI.types.Message).
+    :param last: {"author_id", "by_bot", "badge", "by_vertex"} предыдущего ПОКАЗАННОГО сообщения -
+        нужен, чтобы схлопнуть подпись автора у подряд идущих сообщений одного и того же автора.
+        None/{} - подпись показать (нет предыдущего сообщения). Обнови этот словарь вызовом
+        {"author_id": msg.author_id, "by_bot": msg.by_bot, "badge": msg.badge,
+        "by_vertex": msg.by_vertex} после каждого НЕпустого результата, если форматируешь
+        сообщения по одному в своём цикле (format_messages() делает это сама).
+    :param force_show_author: не схлопывать подпись, даже если она совпадает с last - используй
+        для первого сообщения после того, как ты сама сбросила накопленный текст (например,
+        отправила его отдельным Telegram-сообщением), чтобы новое сообщение не начиналось без
+        подписи автора.
+    :param chat_url: оборачивать ник автора ссылкой на чат на FunPay.
+    :param mono: оборачивать текст обычных сообщений в <code> (моноширинный шрифт).
+    :param hide_watermark: прятать вотермарку бота (Other.watermark в _main.cfg) под спойлером в
+        собственных сообщениях, отправленных ботом.
+    :param show_ads: показывать рекламные сообщения (📣) или молча пропускать их
+        (возвращается пустая строка, last обновлять не нужно).
+    :param show_image_name: показывать ли имя файла у отправленных изображений вместо "photo".
+        None - взять из vertex.show_image_name (глобальная настройка).
+    :param system_message_style: "code" - тело системных сообщений FunPay (author_id == 0) в
+        <code>, как у обычных сообщений; "bold_italic" - <b><i>...</i></b> без <code>.
+
+    :return: строка "{author}{body}" (без завершающих переносов), либо пустая строка, если
+        сообщение нужно молча пропустить (см. show_ads).
+    """
+    account = vertex.account
+    last = last or {}
+
+    is_ad = msg.author_id == 500 and msg.interlocutor_id != 500
+    if is_ad and not show_ads:
+        return ""
+
+    author_text = msg.author
+    if chat_url:
+        author_text = f"<a href='https://funpay.com/chat/?node={msg.chat_id}'>{msg.author}</a>"
+
+    if not force_show_author and msg.author_id == last.get("author_id") and msg.by_bot == last.get("by_bot") \
+            and msg.badge == last.get("badge") and msg.by_vertex == last.get("by_vertex"):
+        author = ""
+    elif msg.author_id == account.id:
+        if msg.is_autoreply:
+            author = f"<i><b>📦 {_('you')} ({msg.badge}):</b></i> "
+        elif msg.by_bot:
+            author = f"<i><b>🤖 FPV:</b></i> "
+        else:
+            author = f"<i><b>🫵 {_('you')}:</b></i> "
+
+    elif msg.author_id == 0:
+        author = f"<i><b>🔵 {author_text}: </b></i>"
+    elif msg.is_employee:
+        author = f"<i><b>📣 {author_text} ({msg.badge}): </b></i>" if is_ad \
+            else f"<i><b>🆘 {author_text} ({msg.badge}): </b></i>"
+    elif msg.author == msg.chat_name:
+        author = f"<i><b>👤 {author_text}: </b></i>"
+        if msg.is_autoreply:
+            author = f"<i><b>🛍️ {author_text} ({msg.badge}):</b></i> "
+        elif msg.author in vertex.blacklist:
+            author = f"<i><b>🚷 {author_text}: </b></i>"
+        elif msg.by_bot:
+            author = f"<i><b>🐦 {author_text}: </b></i>"
+        elif msg.by_vertex:
+            author = f"<i><b>🐺 {author_text}: </b></i>"
+    else:
+        author = f"<i><b>🆘 {author_text} ({_('support')}): </b></i>"
+
+    if msg.text:
+        if msg.author_id == 0 and system_message_style == "bold_italic":
+            body = f"<b><i>{escape(msg.text)}</i></b>"
+        else:
+            text = msg.text
+            hidden_wm = False
+            if hide_watermark and msg.author_id == account.id and msg.by_bot:
+                watermark = vertex.MAIN_CFG["Other"].get("watermark", "")
+                if watermark and text.startswith(f"{watermark}\n"):
+                    text = text.replace(watermark, "", 1)
+                    hidden_wm = True
+            body = escape(text)
+            if mono:
+                body = f"<code>{body}</code>"
+            if hidden_wm:
+                body = f"<tg-spoiler>🐦</tg-spoiler>{body}"
+    elif msg.image_link:
+        is_own_bot_image = msg.author_id == account.id and msg.by_bot
+        show_name = vertex.show_image_name if show_image_name is None else show_image_name
+        name = show_name and not is_own_bot_image and msg.image_name
+        body = f"<a href=\"{msg.image_link}\">{name or _('photo')}</a>"
+    else:
+        body = ""
+
+    return f"{author}{body}"
+
+
+def format_messages(vertex: Vertex, messages: list, **options) -> str:
+    """
+    Форматирует список сообщений чата в HTML для Telegram, вызывая format_message_line() для
+    каждого сообщения по очереди и склеивая результат (см. её докстринг за подробностями и
+    списком поддерживаемых опций - force_show_author/chat_url/mono/hide_watermark/show_ads/
+    show_image_name/system_message_style).
+
+    :param vertex: экземпляр Vertex (нужен account.id, blacklist, show_image_name).
+    :param messages: список сообщений чата (FunPayAPI.types.Message), от старых к новым.
+
+    :return: HTML-форматированный текст (используй с parse_mode="HTML").
+    """
+    lines = []
+    last: dict = {}
+    for msg in messages:
+        line = format_message_line(vertex, msg, last, **options)
+        if not line:
+            continue
+        lines.append(line)
+        last = {"author_id": msg.author_id, "by_bot": msg.by_bot, "badge": msg.badge, "by_vertex": msg.by_vertex}
+    return "\n\n".join(lines)
+
+
 def has_brand_mark(watermark: str) -> bool:
     """
     Проверяет, содержит ли watermark какую-нибудь форму названия
@@ -249,18 +440,23 @@ def generate_profile_text(vertex: Vertex) -> str:
 
     :return: сгенерированный текст с информацией об аккаунте.
     """
-    account = vertex.account  # locale
+    account = vertex.account
     balance = vertex.balance
-    return f"""Статистика аккаунта <b><i>{account.username}</i></b>
 
-<b>ID:</b> <code>{account.id}</code>
-<b>Незавершенных заказов:</b> <code>{account.active_sales}</code>
-<b>Баланс:</b> 
-    <b>₽:</b> <code>{balance.total_rub}₽</code>, доступно для вывода <code>{balance.available_rub}₽</code>.
-    <b>$:</b> <code>{balance.total_usd}$</code>, доступно для вывода <code>{balance.available_usd}$</code>.
-    <b>€:</b> <code>{balance.total_eur}€</code>, доступно для вывода <code>{balance.available_eur}€</code>.
+    def line(sign: str, total: float | None, available: float | None) -> str:
+        # поля, о которых нет информации (None), не выводим
+        text = _("profile_balance", sign, total if total is not None else "?", sign)
+        if available is not None:
+            text += _("profile_available", available, sign)
+        return text + "."
 
-<i>Обновлено:</i>  <code>{time.strftime('%H:%M:%S', time.localtime(account.last_update))}</code>"""
+    lines = [line("₽", balance.total_rub, balance.available_rub),
+             line("$", balance.total_usd, balance.available_usd),
+             line("€", balance.total_eur, balance.available_eur)]
+    if balance.deals is not None:
+        lines.append(_("profile_deals", balance.deals))
+    return _("profile_text", account.username, account.id, "\n".join(lines) + "\n",
+             time.strftime('%H:%M:%S', time.localtime(account.last_update)))
 
 
 def generate_lot_info_text(lot_obj: configparser.SectionProxy) -> str:

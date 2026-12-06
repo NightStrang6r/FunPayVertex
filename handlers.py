@@ -222,7 +222,7 @@ def old_send_new_msg_notification_handler(c: Vertex, e: LastChatMessageChangedEv
     else:
         user = f"👤 {user}"
     text = f"<i><b>{user}: </b></i><code>{utils.escape(str(e.chat))}</code>"
-    kb = keyboards.reply(e.chat.id, e.chat.name, extend=True)
+    kb = keyboards.reply(e.chat.id, e.chat.name, extend=True, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, kb, utils.NotificationTypes.new_message),
            daemon=True).start()
 
@@ -265,49 +265,13 @@ def send_new_msg_notification_handler(c: Vertex, e: NewMessageEvent) -> None:
             any([m and not c.only_my_msg_enabled, f and not c.only_fp_msg_enabled, b and not c.only_bot_msg_enabled]):
         return
 
-    text = ""
-    last_message_author_id = -1
-    last_by_bot = False
-    last_badge = None
-    last_by_vertex = False
-    for i in events:
+    if len(events) < 2:
         message_text = str(e.message)
-        if message_text.strip().lower() in c.AR_CFG.sections() and len(events) < 2:
+        if message_text.strip().lower() in c.AR_CFG.sections() or message_text.startswith("!автовыдача"):
             return
-        elif message_text.startswith("!автовыдача") and len(events) < 2:
-            return
-        if i.message.author_id == last_message_author_id and i.message.by_bot == last_by_bot and \
-                i.message.badge == last_badge and i.message.by_vertex == last_by_vertex:
-            author = ""
-        elif i.message.author_id == c.account.id:
-            author = f"<i><b>🤖 {_('you')} (<i>FPV</i>):</b></i> " if i.message.by_bot else f"<i><b>🫵 {_('you')}:</b></i> "
-            if i.message.is_autoreply:
-                author = f"<i><b>📦 {_('you')} ({i.message.badge}):</b></i> "
-        elif i.message.author_id == 0:
-            author = f"<i><b>🔵 {i.message.author}: </b></i>"
-        elif i.message.is_employee:
-            author = f"<i><b>🆘 {i.message.author} ({i.message.badge}): </b></i>"
-        elif i.message.author == i.message.chat_name:
-            author = f"<i><b>👤 {i.message.author}: </b></i>"
-            if i.message.is_autoreply:
-                author = f"<i><b>🛍️ {i.message.author} ({i.message.badge}):</b></i> "
-            elif i.message.author in c.blacklist:
-                author = f"<i><b>🚷 {i.message.author}: </b></i>"
-            elif i.message.by_bot:
-                author = f"<i><b>🐦 {i.message.author}: </b></i>"
-            elif i.message.by_vertex:
-                author = f"<i><b>🐺 {i.message.author}: </b></i>"
-        else:
-            author = f"<i><b>🆘 {i.message.author} {_('support')}: </b></i>"
-        msg_text = f"<code>{utils.escape(i.message.text)}</code>" if i.message.text else \
-            f"<a href=\"{i.message.image_link}\">" \
-            f"{c.show_image_name and not (i.message.author_id == c.account.id and i.message.by_bot) and i.message.image_name or _('photo')}</a>"
-        text += f"{author}{msg_text}\n\n"
-        last_message_author_id = i.message.author_id
-        last_by_bot = i.message.by_bot
-        last_by_vertex = i.message.by_vertex
-        last_badge = i.message.badge
-    kb = keyboards.reply(chat_id, chat_name, extend=True)
+
+    text = utils.format_messages(c, [i.message for i in events])
+    kb = keyboards.reply(chat_id, chat_name, extend=True, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, kb, utils.NotificationTypes.new_message),
            daemon=True).start()
 
@@ -319,7 +283,7 @@ def send_review_notification(c: Vertex, order: Order, chat_id: int, reply_text: 
     Thread(target=c.telegram.send_notification,
            args=(_("ntfc_new_review").format('⭐' * order.review.stars, order.id, utils.escape(order.review.text),
                                              reply_text),
-                 keyboards.new_order(order.id, order.buyer_username, chat_id),
+                 keyboards.new_order(order.id, order.buyer_username, chat_id, account=c.account),
                  utils.NotificationTypes.review),
            daemon=True).start()
 
@@ -372,7 +336,7 @@ def process_review_handler(c: Vertex, e: NewMessageEvent | LastChatMessageChange
                             indexes.extend([index1, text_[:index1].rfind(char)])
                         text_ = text_[:max(indexes, key=lambda x: (x < ln - 1, x))] + "🐦"
                     text_ = text_.strip()
-                    while text_.count("\n") > 9 and text.count("\n\n") > 1:
+                    while text_.count("\n") > 9 and text_.count("\n\n") > 1:
                         # заменяем с конца все двойные переносы строк на одинарные, но оставляем как можно больше
                         # переносов строк и не менее одного двойного переноса
                         text_ = text_[::-1].replace("\n\n", "\n",
@@ -419,7 +383,7 @@ def send_command_notification_handler(c: Vertex, e: NewMessageEvent | LastChatMe
     else:
         text = vertex_tools.format_msg_text(c.AR_CFG[command]["notificationText"], obj)
 
-    Thread(target=c.telegram.send_notification, args=(text, keyboards.reply(chat_id, chat_name),
+    Thread(target=c.telegram.send_notification, args=(text, keyboards.reply(chat_id, chat_name, account=c.account),
                                                       utils.NotificationTypes.command), daemon=True).start()
 
 
@@ -586,22 +550,14 @@ def send_new_order_notification_handler(c: Vertex, e: NewOrderEvent, *args):
         # Без пояснения от этого остаётся "<i></i>" и висячий перевод строки.
         text = text.replace("<i></i>", "").rstrip()
 
-    chat = c.account.get_chat_by_name(e.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = e.order.chat_id
-    keyboard = keyboards.new_order(e.order.id, e.order.buyer_username, chat_id)
+    # order.chat_id - буквенный ID чата (users-X-Y); new_order сам заменит его коротким токеном
+    keyboard = keyboards.new_order(e.order.id, e.order.buyer_username, e.order.chat_id, account=c.account)
     Thread(target=c.telegram.send_notification, args=(text, keyboard, utils.NotificationTypes.new_order),
            daemon=True).start()
 
 
 def deliver_goods(c: Vertex, e: NewOrderEvent, *args):
-    chat = c.account.get_chat_by_name(e.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = e.order.chat_id
+    chat_id = e.order.chat_id  # буквенный ID чата (users-X-Y)
     cfg_obj = getattr(e, "config_section_obj")
     delivery_text = vertex_tools.format_order_text(cfg_obj["response"], e.order)
 
@@ -680,20 +636,21 @@ def send_delivery_notification_handler(c: Vertex, e: NewOrderEvent):
 
 def update_current_lots(c: Vertex, e: NewOrderEvent):
     logger.info("Получаю информацию о лотах...")  # locale
-    attempts = 3
-    while attempts:
+    attempt = 0
+    while True:
         try:
             c.curr_profile = c.account.get_user(c.account.id)
             c.curr_profile_last_tag = e.runner_tag
             break
-        except:
+        except Exception as ex:
             logger.error("Произошла ошибка при получении информации о лотах.")  # locale
             logger.debug("TRACEBACK", exc_info=True)
-            attempts -= 1
-            time.sleep(2)
-    else:
-        logger.error("Не удалось получить информацию о лотах: превышено кол-во попыток.")  # locale
-        return
+            # повторяем только временные сбои: HTTP-адаптер их уже повторял - продолжаем его паузы
+            if attempt >= 2 or not exceptions.is_temporary_error(ex):
+                logger.error("Не удалось получить информацию о лотах.")  # locale
+                return
+            time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+            attempt += 1
 
 
 def update_profile_lots(c: Vertex, e: NewOrderEvent):
@@ -716,8 +673,8 @@ def update_lot_state(vertex: Vertex, lot: types.LotShortcut, task: int) -> bool:
 
     :return: результат выполнения.
     """
-    attempts = 3
-    while attempts:
+    attempt = 0
+    while True:
         try:
             lot_fields = vertex.account.get_lot_fields(lot.id)
             if task == (1 if lot_fields.active else -1):
@@ -739,10 +696,12 @@ def update_lot_state(vertex: Vertex, lot: types.LotShortcut, task: int) -> bool:
                 return False
             logger.error(f"Произошла ошибка при изменении состояния лота $YELLOW{lot.description}$RESET.")  # locale
             logger.debug("TRACEBACK", exc_info=True)
-            attempts -= 1
-            time.sleep(2)
-    logger.error(
-        f"Не удалось изменить состояние лота $YELLOW{lot.description}$RESET: превышено кол-во попыток.")  # locale
+            # повторяем только временные сбои: отказ FunPay (например, ошибку сохранения лота) повторять бесполезно
+            if attempt >= 2 or not exceptions.is_temporary_error(e):
+                break
+            time.sleep(fp_utils.retry_delay_after_adapter(attempt))
+            attempt += 1
+    logger.error(f"Не удалось изменить состояние лота $YELLOW{lot.description}$RESET.")  # locale
     return False
 
 
@@ -845,11 +804,7 @@ def send_thank_u_message_handler(vertex: Vertex, event: OrderStatusChangedEvent)
         return
 
     text = vertex_tools.format_order_text(vertex.MAIN_CFG["OrderConfirm"]["replyText"], event.order)
-    chat = vertex.account.get_chat_by_name(event.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = event.order.chat_id
+    chat_id = event.order.chat_id  # буквенный ID чата (users-X-Y)
     logger.info(f"Пользователь $YELLOW{event.order.buyer_username}$RESET подтвердил выполнение заказа "  # locale
                 f"$YELLOW{event.order.id}.$RESET")  # locale
     logger.info(f"Отправляю ответное сообщение ...")  # locale
@@ -864,16 +819,13 @@ def send_order_confirmed_notification_handler(vertex: Vertex, event: OrderStatus
     if not event.order.status == types.OrderStatuses.CLOSED:
         return
 
-    chat = vertex.account.get_chat_by_name(event.order.buyer_username)
-    if chat:
-        chat_id = chat.id
-    else:
-        chat_id = event.order.chat_id
+    # order.chat_id - буквенный ID чата (users-X-Y); токен - числовой ID чата, если чат известен
+    ref = utils.chat_ref(vertex.account, event.order.chat_id)
     Thread(target=vertex.telegram.send_notification,  # locale
            args=(
-               f"""🪙 Пользователь <a href="https://funpay.com/chat/?node={chat_id}">{event.order.buyer_username}</a> """
+               f"""🪙 Пользователь <a href="{utils.chat_link(vertex.account, ref)}">{event.order.buyer_username}</a> """
                f"""подтвердил выполнение заказа <code>{event.order.id}</code>. (<code>{event.order.price} {event.order.currency}</code>)""",
-               keyboards.new_order(event.order.id, event.order.buyer_username, chat_id),
+               keyboards.new_order(event.order.id, event.order.buyer_username, ref),
                utils.NotificationTypes.order_confirmed),
            daemon=True).start()
 
@@ -885,7 +837,8 @@ def send_bot_started_notification_handler(c: Vertex, *args):
     if c.telegram is None:
         return
     text = _("fpv_init", c.VERSION, c.account.username, c.account.id,
-             c.balance.total_rub, c.balance.total_usd, c.balance.total_eur, c.account.active_sales)
+             c.balance.total_rub, c.balance.total_usd, c.balance.total_eur,
+             c.balance.deals if c.balance.deals is not None else "?")
     for i in c.telegram.init_messages:
         try:
             c.telegram.bot.edit_message_text(text, i[0], i[1])
